@@ -1,0 +1,9 @@
+﻿################################################################################
+# This .gitignore file was automatically created by Microsoft(R) Visual Studio.
+################################################################################
+
+/.vs/DocXGenerator
+/DocXGenerator/obj
+/Examples/BasicExample/bin
+/Tools
+/Examples/BasicExample/obj
