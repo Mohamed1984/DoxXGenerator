@@ -1,22 +1,27 @@
-﻿using System.Net.Security;
+﻿using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Drawing.Diagrams;
+using DocumentFormat.OpenXml.Drawing.Pictures;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Validation;
+using DocumentFormat.OpenXml.Wordprocessing;
+using System.Buffers.Text;
+using System.Collections.Generic;
+using System.ComponentModel.DataAnnotations;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net.Security;
 using System.Text;
 using System.Text.Json;
-using DocumentFormat.OpenXml;
-using DocumentFormat.OpenXml.Packaging;
-using DocumentFormat.OpenXml.Wordprocessing;
-using System.Text.RegularExpressions;
 using System.Text.Json.Nodes;
-using DocumentFormat.OpenXml.Drawing.Diagrams;
-using System.Diagnostics;
-using System.Collections.Generic;
-using System.Linq;
-using System.IO;
+using System.Text.RegularExpressions;
+
 
 namespace ReportComposer
 {
 	internal enum HandleState
 	{
-		Advance,SeekToMatchingEndRepeat,Error
+		Advance, SeekToMatchingEndRepeat, Error
 	}
 	public class WordComposer
 	{
@@ -42,6 +47,7 @@ namespace ReportComposer
 		public void SaveToFile(Stream file)
 		{
 			injectData();
+
 			_template.Save();
 			memStream.Position = 0;
 			memStream.CopyTo(file);
@@ -50,27 +56,103 @@ namespace ReportComposer
 
 		private void injectData()
 		{
-			Debug.Assert(_template?.MainDocumentPart != null);
 
-			var doc = _template.MainDocumentPart.Document;
 
-			Debug.Assert(doc.FirstChild != null);
-			Debug.Assert(doc.LastChild != null);
+			var mainDocPart = _template?.MainDocumentPart
+				?? throw new ValidationException("Docx file malformed. No main document part!");
 
-			processNodeRange(doc.FirstChild, doc.LastChild);
+			var doc = mainDocPart.Document;
 
-			foreach (HeaderPart header in _template.MainDocumentPart.HeaderParts)
+			var docFirstChild = doc.FirstChild ??
+				throw new ValidationException("Docx file malformed. No main document first child!");
+
+			var docLastChild = doc.LastChild ??
+				throw new ValidationException("Docx file malformed. No main document last child!");
+
+			//image directives
+			//we simply scan the document for all image directives
+			//we convert the alternate text elements to sdt elements with the 
+			//same content.
+			//At the end of processing, we replace the image data with the bounded value
+			//of the created sdt element
+			var node = docFirstChild;
+			while (true)
 			{
-				Debug.Assert(header.Header.FirstChild != null);
-				Debug.Assert(header.Header.LastChild != null);
+				if (node is DocumentFormat.OpenXml.Drawing.Pictures.Picture pic)
+					InjectSdtInPicture(pic);
+				else
+					foreach (var e in node.Descendants<DocumentFormat.OpenXml.Drawing.Pictures.Picture>())
+						InjectSdtInPicture(e);
+
+				if (node == docLastChild)
+					break;
+				node = node.NextSibling();
+				if (node == null)
+					break;
+			}
+
+			processNodeRange(docFirstChild, docLastChild);
+
+			foreach (HeaderPart header in mainDocPart.HeaderParts)
+			{
+				if (header.Header.FirstChild == null || header.Header.LastChild == null)
+					continue;
 				processNodeRange(header.Header.FirstChild, header.Header.LastChild);
 			}
-			foreach(FooterPart footer in _template.MainDocumentPart.FooterParts)
+			foreach (FooterPart footer in _template.MainDocumentPart.FooterParts)
 			{
-				Debug.Assert(footer.Footer.FirstChild != null);
-				Debug.Assert(footer.Footer.LastChild != null);
+				if (footer.Footer.FirstChild == null || footer.Footer.LastChild == null)
+					continue;
 				processNodeRange(footer.Footer.FirstChild, footer.Footer.LastChild);
 			}
+		}
+
+		private HandleState handleImage(SdtElement labelPlaceholer, byte[] imageData)
+		{
+			//find the parent Picture element
+			OpenXmlElement? picElem = labelPlaceholer.Parent;
+			while (picElem != null)
+			{
+				if (picElem is DocumentFormat.OpenXml.Drawing.Pictures.Picture)
+					break;
+				else
+					picElem = picElem.Parent;
+			}
+
+			var pic = (DocumentFormat.OpenXml.Drawing.Pictures.Picture)(picElem
+				?? throw new ValidationException("Docx file malformed. A picture element was not found"));
+
+			var blip = pic.Descendants<DocumentFormat.OpenXml.Drawing.Blip>().SingleOrDefault();
+
+			if (blip == null)
+				return HandleState.Error;
+
+			var oldPicId = "" + blip.Embed;
+
+			if (string.IsNullOrEmpty(oldPicId))
+				return HandleState.Advance;
+
+			var mainPart = _template.MainDocumentPart
+				?? throw new ValidationException("Docx file malformed. No main document part");
+
+			//get type of old pic
+
+			var oldImageContentType = mainPart.GetPartById(oldPicId).ContentType;
+
+			//create new image part
+			ImagePart newImagePart = mainPart.AddImagePart(oldImageContentType);
+
+			using (var stream = new MemoryStream(imageData))
+			{
+				stream.Seek(0, SeekOrigin.Begin);
+				newImagePart.FeedData(stream);
+			}
+
+			blip.Embed = "" + mainPart.GetIdOfPart(newImagePart);
+
+			labelPlaceholer.Parent?.RemoveChild(labelPlaceholer);
+
+			return HandleState.Advance;
 		}
 
 		private void processNodeRange(OpenXmlElement firstNode, OpenXmlElement lastNode)
@@ -86,9 +168,7 @@ namespace ReportComposer
 					directives.Enqueue(sdt);
 				else
 					foreach (var e in node.Descendants<SdtElement>())
-					{
 						directives.Enqueue(e);
-					}
 
 				if (node == lastNode)
 					break;
@@ -103,26 +183,45 @@ namespace ReportComposer
 				if (isDetached(directive))
 					continue;
 				state = handleDirective(directive, state);
+			}
+		}
 
+		private void InjectSdtInPicture(DocumentFormat.OpenXml.Drawing.Pictures.Picture pic)
+		{
+			var props = pic.Descendants<DocumentFormat.OpenXml.Drawing.Pictures.NonVisualDrawingProperties>();
+			foreach (var prop in props)
+			{
+				var directive = ("" + prop.Description).Trim();
+				if (directive.StartsWith("@Image"))
+				{
+					var directiveText = "" + directive;
+
+					var newSdt = new SdtRun();
+					newSdt.SdtContentRun = new SdtContentRun(
+						new Run(new Text(directiveText)));
+
+					prop.InsertAfterSelf(newSdt);
+					Debug.Assert(prop?.Parent != null);
+					break;//only process one document properties element
+				}
 			}
 		}
 
 		private bool isDetached(OpenXmlElement? e)
 		{
-			OpenXmlElement? p=null;
-			while(e!=null)
+			OpenXmlElement? p = null;
+			while (e != null)
 			{
 				p = e;
 				e = e.Parent;
 			}
 
 			return p != _template.MainDocumentPart?.Document
-				&& (!_template?.MainDocumentPart?.HeaderParts.Any(e => e.Header == p)??true)
-				&& (!_template?.MainDocumentPart?.FooterParts.Any(e => e.Footer == p)??true);
+				&& (!_template?.MainDocumentPart?.HeaderParts.Any(e => e.Header == p) ?? true)
+				&& (!_template?.MainDocumentPart?.FooterParts.Any(e => e.Footer == p) ?? true);
 
 		}
 
-		
 
 		private int repeatDepth = 0;
 		private HandleState handleDirective(SdtElement cell, HandleState state)
@@ -251,7 +350,7 @@ namespace ReportComposer
 			if (match.Success)
 			{
 				var maskVar = match.Groups["maskVar"]?.Value ?? "";
-				
+
 				if (contextStack.Count > 0)
 				{
 					var context = contextStack.Peek();
@@ -342,13 +441,36 @@ namespace ReportComposer
 				return HandleState.Advance;
 			}
 
+			var regImage = new Regex(@"@Image{(?<imageBindingExpr>.+)}");
+			match = regImage.Match(directive);
+			if (match.Success)
+			{
+				var imageBindingExpr = match.Groups["imageBindingExpr"]?.Value ?? "";
+
+				if (contextStack.Count > 0)
+				{
+					var context = contextStack.Peek();
+					var imageData = GetBindingExprValue(context.Context, imageBindingExpr);
+
+					if (imageData is JsonValue val)
+					{
+						var imageStr = "" + val;
+
+						var imageBytes = System.Convert.FromBase64String(imageStr);
+
+						return handleImage(cell, imageBytes);
+					}
+				}
+				return HandleState.Advance;
+			}
+
 			return HandleState.Advance;
 		}
 
 		private HandleState handleRemoveRow(OpenXmlElement placeholder)
 		{
 			OpenXmlElement? row = placeholder;
-			while(row is not TableRow)
+			while (row is not TableRow)
 			{
 				if (row?.Parent == null)
 					break;
@@ -358,6 +480,7 @@ namespace ReportComposer
 			row?.Remove();
 			return HandleState.Advance;
 		}
+
 
 		private HandleState handleRemoveCol(OpenXmlElement placeholder)
 		{
@@ -394,23 +517,24 @@ namespace ReportComposer
 
 			var rowContainer = row.Parent;
 
-			Debug.Assert(rowContainer != null);
-
-			foreach (var item in rowContainer)
+			if (rowContainer != null)
 			{
-				if (item is TableRow)
+				foreach (var item in rowContainer)
 				{
-					var cellCounter = 0;
-					foreach (var x in item.ChildElements)
+					if (item is TableRow)
 					{
-						if (x is TableCell || x is SdtCell)
+						var cellCounter = 0;
+						foreach (var x in item.ChildElements)
 						{
-							if (cellCounter == colIndex)
+							if (x is TableCell || x is SdtCell)
 							{
-								x.Remove();
-								break;
+								if (cellCounter == colIndex)
+								{
+									x.Remove();
+									break;
+								}
+								cellCounter++;
 							}
-							cellCounter++;
 						}
 					}
 				}
@@ -464,11 +588,10 @@ namespace ReportComposer
 			//now remove the placeholder
 			RemovePlaceholder(placeholder);
 
-			var rowContainer = row.Parent;
+			var rowContainer = row.Parent
+				?? throw new ValidationException("Docx file malformed!. A table row has no parent.");
 
-			Debug.Assert(rowContainer != null);
-
-			foreach(var item in rowContainer)
+			foreach (var item in rowContainer)
 			{
 				OpenXmlElement? firstInsertedCell = null;
 				OpenXmlElement? lastInsertedCell = null;
@@ -497,19 +620,25 @@ namespace ReportComposer
 					for (int j = 0; j < dataLen; j++)
 					{
 						var templateCell = firstTemplateCell;
-						Debug.Assert(templateCell != null);
+
 						for (int i = 0; i < colSpan; i++)
 						{
-							Debug.Assert(templateCell != null);
 							var newCell = templateCell.CloneNode(true);
 							firstTemplateCell.InsertBeforeSelf(newCell);
 							InjectIndex(newCell, indexLabel, j);
-							templateCell = templateCell.NextSibling();
+							
 
 							if (i == 0 && j == 0)
 								firstInsertedCell = newCell;
 
 							lastInsertedCell = newCell;
+
+							templateCell = templateCell.NextSibling();
+
+							if (templateCell == null)//silently skip the possible error
+								break;
+
+							
 						}
 					}
 					//remove template cells
@@ -531,89 +660,41 @@ namespace ReportComposer
 				}
 			}
 
-			//placeholder.Remove();
-			//if (e is TableRow row)
-			//{
-			//	List<TableRow> dataRows = new List<TableRow>();
-			//	dataRows.Add(row);
-
-			//	int rowCounter = 0;
-			//	while (row.NextSibling<TableRow>() is TableRow nextRow && rowCounter < rowSpan)
-			//	{
-			//		dataRows.Add(nextRow);
-			//		row = nextRow;
-			//		rowCounter++;
-			//	}
-
-			//	TableRow? firstNewRow = null;
-			//	TableRow? lastNewRow = null;
-			//	//now we have all rows to work on
-			//	for (int i = 0; i < dataLen; i++)
-			//	{
-
-			//		for (int j = 0; j < dataRows.Count; j++)
-			//		{
-			//			var r = dataRows[j].CloneNode(true) as TableRow;
-
-			//			Debug.Assert(r != null);
-
-			//			dataRows[0].InsertBeforeSelf(r);
-
-			//			InjectRowIndex(r, indexLabel, i);
-
-			//			if (i == 0 && j == 0)
-			//				firstNewRow = r;
-			//			lastNewRow = r;
-			//		}
-			//	}
-			//	//delete original template data rows
-			//	foreach (var r in dataRows)
-			//	{
-			//		r.Remove();
-			//	}
-			//	if (firstNewRow != null)
-			//	{
-			//		Debug.Assert(lastNewRow != null);
-			//		processNodeRange(firstNewRow, lastNewRow);
-			//	}
-			//}
 			return HandleState.Advance;
 		}
 
 
-		private HandleState handleRowRepeat(SdtElement placeholder,string indexLabel,int dataLen,int rowSpan=1)
+		private HandleState handleRowRepeat(SdtElement placeholder, string indexLabel, int dataLen, int rowSpan = 1)
 		{
 			//get the Row
 			OpenXmlElement? e = placeholder;
-			while(!(e is TableRow)&& e!=null)
+			while (!(e is TableRow) && e != null)
 			{
 				e = e.Parent;
 			}
 			placeholder.Remove();
-			if(e is TableRow row)
+			if (e is TableRow row)
 			{
 				List<TableRow> dataRows = new List<TableRow>();
 				dataRows.Add(row);
 
 				int rowCounter = 0;
-				while(row.NextSibling<TableRow>()is TableRow nextRow && rowCounter<rowSpan)
+				while (row.NextSibling<TableRow>() is TableRow nextRow && rowCounter < rowSpan - 1)
 				{
 					dataRows.Add(nextRow);
 					row = nextRow;
 					rowCounter++;
 				}
 
-				TableRow? firstNewRow=null;
-				TableRow? lastNewRow=null;
+				TableRow? firstNewRow = null;
+				TableRow? lastNewRow = null;
 				//now we have all rows to work on
-				for(int i=0;i<dataLen;i++)
+				for (int i = 0; i < dataLen; i++)
 				{
-					
-					for(int j=0;j<dataRows.Count;j++)
-					{
-						var r = dataRows[j].CloneNode(true) as TableRow;
 
-						Debug.Assert(r != null);
+					for (int j = 0; j < dataRows.Count; j++)
+					{
+						var r = (TableRow)dataRows[j].CloneNode(true);
 
 						dataRows[0].InsertBeforeSelf(r);
 
@@ -642,77 +723,78 @@ namespace ReportComposer
 		{
 			foreach (var sdt in elem.Descendants<SdtElement>())
 			{
-				var str = sdt.InnerText;
-				str = str.Replace($"#{indexlabel}", "" + indexValue);
-				injectContentInSdt(sdt, str);
+				var xml = sdt.InnerXml;
+				xml = xml.Replace($"#{indexlabel}", "" + indexValue);
+				sdt.InnerXml = xml;
+
+				//var str = sdt.InnerText;
+				//str = str.Replace($"#{indexlabel}", "" + indexValue);
+				//injectContentInSdt(sdt, str);
 			}
 		}
-		private RepeatData? _curRepeatData=null;
-		private HandleState handleRepeat(SdtElement startPlaceholder,JsonObject context, string bindExpr)
+		private RepeatData? _curRepeatData = null;
+		private HandleState handleRepeat(SdtElement startPlaceholder, JsonObject context, string bindExpr)
 		{
-			var arr=GetBindingExprValue(context, bindExpr);
+			var arr = GetBindingExprValue(context, bindExpr);
 			if (arr is JsonArray data)
 			{
-				_curRepeatData = new RepeatData(startPlaceholder,bindExpr, data);
+				_curRepeatData = new RepeatData(startPlaceholder, bindExpr, data);
 				return HandleState.SeekToMatchingEndRepeat;
 			}
 			return HandleState.Advance;
 		}
 		private HandleState handleEndRepeat(SdtElement endPlaceholder)
 		{
-			Debug.Assert(_curRepeatData != null);
-
-			var startNode = _curRepeatData.StartPlaceholder;
-			var endNode = endPlaceholder;
-
-			var data = _curRepeatData.Data;
-
-			var innerContent = getRepeatInnerElements(startNode, endNode,out var commonParent);
-
-			Debug.Assert(commonParent != null);
-
-			var firstElement = innerContent[0];
-			var lastElement = innerContent[innerContent.Count - 1];
-			//make the repetitions
-
-			injectContentInSdt(endNode, "@EndContext");
-			
-			
-
-			OpenXmlElement? firstNewElement=null;
-			OpenXmlElement? lastNewElement=null;
-			for (int i=0;i< data.Count; i++)
+			if (_curRepeatData != null)
 			{
-				var datai = data[i];
+				var startNode = _curRepeatData.StartPlaceholder;
+				var endNode = endPlaceholder;
 
-				var contextName = _curRepeatData.ArrayName + "[" + i + "]";
+				var data = _curRepeatData.Data;
 
-				injectContentInSdt(startNode, "@Context{" + contextName + "}");
+				var innerContent = getRepeatInnerElements(startNode, endNode, out var commonParent);
 
-				for(int j=0;j<innerContent.Count;j++)
+				var firstElement = innerContent[0];
+				var lastElement = innerContent[innerContent.Count - 1];
+				//make the repetitions
+
+				injectContentInSdt(endNode, "@EndContext");
+
+				OpenXmlElement? firstNewElement = null;
+				OpenXmlElement? lastNewElement = null;
+				for (int i = 0; i < data.Count; i++)
 				{
-					var newNode=innerContent[j].CloneNode(true);
+					var datai = data[i];
 
-					commonParent.InsertBefore(newNode, firstElement);
+					var contextName = _curRepeatData.ArrayName + "[" + i + "]";
 
-					if (i == 0 && j == 0)
-						firstNewElement = newNode;
+					injectContentInSdt(startNode, "@Context{" + contextName + "}");
 
-					lastNewElement = newNode;
+					for (int j = 0; j < innerContent.Count; j++)
+					{
+						var newNode = innerContent[j].CloneNode(true);
+
+						commonParent.InsertBefore(newNode, firstElement);
+
+						if (i == 0 && j == 0)
+							firstNewElement = newNode;
+
+						lastNewElement = newNode;
+					}
 				}
-			}
-			//now strip the inner content
-			foreach (var e in innerContent)
-				e.Remove();
+				//now strip the inner content
+				foreach (var e in innerContent)
+					e.Remove();
 
-			if (firstNewElement != null)
-			{
-				Debug.Assert(lastNewElement != null);
-				processNodeRange(firstNewElement, lastNewElement);
+				if (firstNewElement != null)
+				{
+					Debug.Assert(lastNewElement != null);
+					processNodeRange(firstNewElement, lastNewElement);
+				}
 			}
 			return HandleState.Advance;
 		}
-		private void injectContentInSdt(SdtElement e,string text)
+		private void injectContentInSdt(SdtElement e, string text)
 		{
 			if (e is SdtBlock block)
 			{
@@ -734,20 +816,34 @@ namespace ReportComposer
 			else
 				Debug.Assert(false);
 		}
-		//private string ConvertToXml(IEnumera)
-		private List<OpenXmlElement> getRepeatInnerElements(SdtElement start,SdtElement end,out OpenXmlElement? commonParent)
+
+		/// <summary>
+		/// Finds the common parent of start repeat and end repeat and
+		/// returns the inner elements
+		/// </summary>
+		/// <param name="start"></param>
+		/// <param name="end"></param>
+		/// <param name="commonParent"></param>
+		/// <returns></returns>
+		private List<OpenXmlElement> getRepeatInnerElements(SdtElement start, SdtElement end, out OpenXmlElement commonParent)
 		{
 			var startPath = getXmlPath(start);
 			var endPath = getXmlPath(end);
 
-			commonParent = null;
+			if (startPath.Count == 0
+				|| endPath.Count == 0
+				|| startPath.Peek() != endPath.Peek())
+				throw new ValidationException("DocX file malformed. No common element for Repeat and EndRepeat !");
+			else
+				commonParent = startPath.Peek();
+
 			//get the common parent
-			while(startPath.Peek()==endPath.Peek())
+			while (startPath.Peek() == endPath.Peek())
 			{
 				commonParent = startPath.Pop();
 				endPath.Pop();
 			}
-			Debug.Assert(commonParent != null);
+			//Debug.Assert(commonParent != null);
 			Debug.Assert(startPath.Count > 0);
 			Debug.Assert(endPath.Count > 0);
 
@@ -756,7 +852,7 @@ namespace ReportComposer
 
 			List<OpenXmlElement> blockElements = new List<OpenXmlElement>();
 			bool inside = false;
-			foreach(var e in commonParent)
+			foreach (var e in commonParent)
 			{
 				if (e == startElement)
 					inside = true;
@@ -772,9 +868,12 @@ namespace ReportComposer
 		{
 			Stack<OpenXmlElement> path = new Stack<OpenXmlElement>();
 			path.Push(node);
-			while (path.Peek().Parent != null)
+			while (true)
 			{
-				path.Push(path.Peek().Parent);
+				var parent = path.Peek().Parent;
+				if (parent == null)
+					break;
+				path.Push(parent);
 			}
 			return path;
 		}
@@ -788,25 +887,109 @@ namespace ReportComposer
 			{
 				if (placeholder is SdtBlock block)
 				{
-					placeholder.Parent?.ReplaceChild(new Paragraph(new Run(
-						new Text(value.ToString()))),
-						placeholder);
+					var p = block.Descendants<Paragraph>().FirstOrDefault();
+					var pProps = block.SdtProperties?
+						.Descendants<ParagraphProperties>().FirstOrDefault()
+						?? p?.ParagraphProperties;
+					pProps?.Remove();
+
+					var run = p?.Descendants<Run>().FirstOrDefault();
+					var runProps = block.SdtProperties?
+						.Descendants<RunProperties>().FirstOrDefault()
+						?? run?.RunProperties;
+					runProps?.Remove();
+
+					var newRun = new Run(new Text("" + value));
+
+					newRun.RunProperties = runProps;
+
+					var newP = new Paragraph(newRun);
+
+					newP.ParagraphProperties = pProps;
+
+					placeholder.Parent?.ReplaceChild(newP, placeholder);
+
 				}
-				else if (placeholder is SdtRun)
-					placeholder.Parent?.ReplaceChild(new Run(
-					new Text(value.ToString())),
-					placeholder);
-				else if(placeholder is SdtCell)
-					placeholder.Parent?.ReplaceChild(
-						new SdtCell(
-						new SdtContentCell(
-					new TableCell(
-						new Paragraph(
-					new Run(new Text(value.ToString()))))))
-						,placeholder);
+				else if (placeholder is SdtRun sdtRun)
+				{
+					var runProps = sdtRun.SdtProperties?.Descendants<RunProperties>().FirstOrDefault();
+
+					runProps?.Remove();
+
+					var newRun = new Run(new Text("" + value));
+
+					newRun.RunProperties = runProps;
+
+					placeholder.Parent?.ReplaceChild(newRun, placeholder);
+				}
+				else if (placeholder is SdtCell sdtCell)
+				{
+					var cell = placeholder.Descendants<TableCell>().FirstOrDefault();
+					var cellProps = sdtCell.SdtProperties?.Descendants<TableCellProperties>()
+						.FirstOrDefault() ?? cell.TableCellProperties;
+					cellProps?.Remove();
+
+					var p = cell.Descendants<Paragraph>().FirstOrDefault();
+					var pProps = sdtCell.SdtProperties?.Descendants<ParagraphProperties>()
+						.FirstOrDefault() ?? p?.ParagraphProperties;
+					pProps?.Remove();
+
+					var run = p?.Descendants<Run>().FirstOrDefault();
+					var runProps = sdtCell.SdtProperties?.Descendants<RunProperties>()
+						.FirstOrDefault() ?? run?.RunProperties;
+					runProps?.Remove();
+
+
+					//construct new content
+					var newRun = new Run(new Text("" + value));
+
+					newRun.RunProperties = runProps;
+
+					var newP = new Paragraph(newRun);
+
+					newP.ParagraphProperties = pProps;
+
+					var newCell = new TableCell(newP);
+
+					newCell.TableCellProperties = cellProps;
+
+					placeholder.Parent?.ReplaceChild(newCell, placeholder);
+				}
 			}
 			return HandleState.Advance;
 		}
+
+		//private HandleState handleImageBindExpr(object placeholder, string bindExpr, JsonObject context)
+		//{
+		//	var value = GetBindingExprValue(context, bindExpr)?.ToString();
+
+		//	if (value != null)
+		//	{
+		//		var base64Data = value.ToString();
+		//		byte[] imgBytes=System.Convert.FromBase64String(base64Data);
+
+
+		//		if (placeholder is SdtBlock block)
+		//		{
+		//			placeholder.Parent?.ReplaceChild(new Paragraph(new Run(
+		//				new Text(value.ToString()))),
+		//				placeholder);
+		//		}
+		//		else if (placeholder is SdtRun)
+		//			placeholder.Parent?.ReplaceChild(new Run(
+		//			new Text(value.ToString())),
+		//			placeholder);
+		//		else if (placeholder is SdtCell)
+		//			placeholder.Parent?.ReplaceChild(
+		//				new SdtCell(
+		//				new SdtContentCell(
+		//			new TableCell(
+		//				new Paragraph(
+		//			new Run(new Text(value.ToString()))))))
+		//				, placeholder);
+		//	}
+		//	return HandleState.Advance;
+		//}
 
 		private HandleState handleStartContext(SdtElement placeholder, string? newContextName,
 			string newContextPath)
@@ -814,20 +997,25 @@ namespace ReportComposer
 			Debug.Assert(placeholder.Parent != null);
 			var context = getContext();
 
-			JsonObject? newContext = null; ;
+
 			if (context != null)
-				newContext = GetBindingExprValue(context, newContextPath) as JsonObject;
+			{
+				var newContext = GetBindingExprValue(context, newContextPath) as JsonObject;
 
-			contextStack.Push(new ContextEntry(newContext, newContextName));
+				if (newContext != null)
+				{
+					contextStack.Push(new ContextEntry(newContext, newContextName));
 
-			placeholder.Parent.RemoveChild(placeholder);
+					placeholder.Parent?.RemoveChild(placeholder);
+				}
+			}
 			return HandleState.Advance;
 		}
 		private HandleState handleEndContext(SdtElement placeholder)
 		{
 			Debug.Assert(placeholder.Parent != null);
 			contextStack.Pop();
-			placeholder.Parent.RemoveChild(placeholder);
+			placeholder.Parent?.RemoveChild(placeholder);
 			return HandleState.Advance;
 		}
 
@@ -902,7 +1090,7 @@ namespace ReportComposer
 
 	internal class RepeatData
 	{
-		public RepeatData(SdtElement startPlaceholder,string arrayName,JsonArray data)
+		public RepeatData(SdtElement startPlaceholder, string arrayName, JsonArray data)
 		{
 			ArrayName = arrayName;
 			Data = data;
