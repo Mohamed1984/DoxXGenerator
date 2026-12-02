@@ -64,7 +64,7 @@ jobs:
         id: nuget-login
         uses: NuGet/login@v1
         with:
-          user: Mohamed1984
+          user: MohamedMerzban1984
 
       - name: Push to NuGet.org
         # The .snupkg symbols package next to the .nupkg is pushed automatically
