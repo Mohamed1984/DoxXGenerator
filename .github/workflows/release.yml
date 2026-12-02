@@ -31,6 +31,7 @@ jobs:
           dotnet-version: |
             9.0.x
             10.0.x
+            11.0.x
 
       - name: Get version from tag
         id: version
@@ -63,7 +64,7 @@ jobs:
         id: nuget-login
         uses: NuGet/login@v1
         with:
-          user: MohamedMerzban1984
+          user: Mohamed1984
 
       - name: Push to NuGet.org
         # The .snupkg symbols package next to the .nupkg is pushed automatically
