@@ -7,3 +7,14 @@
 /Examples/BasicExample/bin
 /Tools
 /Examples/BasicExample/obj
+
+# Build output when building without the local SharedLibraries folder (e.g. CI)
+/DocXGenerator/bin
+/artifacts
+/Examples/Workspace/ci-result.docx
+
+# Word lock files
+~$*
+
+# Real student data - must never be published
+/Examples/Workspace/studentList.json

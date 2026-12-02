@@ -27,8 +27,11 @@ namespace ReportComposer
 	{
 		public WordComposer(string templateFilePath, JsonObject jsonData)
 		{
-			_template = WordprocessingDocument.Open(templateFilePath, false)
-				.Clone(memStream, true);
+			//clone the template into memory and release the template file immediately
+			using (var source = WordprocessingDocument.Open(templateFilePath, false))
+			{
+				_template = source.Clone(memStream, true);
+			}
 
 			contextStack.Push(new ContextEntry(jsonData, "$"));
 		}
@@ -39,9 +42,10 @@ namespace ReportComposer
 
 		public void SaveToFile(string fileName)
 		{
-			var stream = new FileStream(fileName, FileMode.Create);
-			SaveToFile(stream);
-			stream.Close();
+			using (var stream = new FileStream(fileName, FileMode.Create))
+			{
+				SaveToFile(stream);
+			}
 		}
 
 		public void SaveToFile(Stream file)
@@ -284,7 +288,8 @@ namespace ReportComposer
 
 			var regEndContext = new Regex(@"@EndContext");
 			match = regEndContext.Match(directive);
-			if (match.Success && contextStack.Count > 0)
+			//never pop the root context
+			if (match.Success && contextStack.Count > 1)
 			{
 				return handleEndContext(cell);
 			}
@@ -997,17 +1002,23 @@ namespace ReportComposer
 			Debug.Assert(placeholder.Parent != null);
 			var context = getContext();
 
+			var newContext = context == null
+				? null
+				: GetBindingExprValue(context, newContextPath) as JsonObject;
 
-			if (context != null)
+			if (newContext != null)
 			{
-				var newContext = GetBindingExprValue(context, newContextPath) as JsonObject;
+				contextStack.Push(new ContextEntry(newContext, newContextName));
 
-				if (newContext != null)
-				{
-					contextStack.Push(new ContextEntry(newContext, newContextName));
-
-					placeholder.Parent?.RemoveChild(placeholder);
-				}
+				placeholder.Parent?.RemoveChild(placeholder);
+			}
+			else
+			{
+				//the path did not resolve to an object. Push an empty context anyway
+				//so that the matching @EndContext pops this scope and not the outer one.
+				//Bindings inside the scope stay unresolved, and the @Context directive
+				//is left in the document so the problem is visible.
+				contextStack.Push(new ContextEntry(new JsonObject(), newContextName));
 			}
 			return HandleState.Advance;
 		}

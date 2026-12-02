@@ -1,8 +1,9 @@
 # DocX Generator
 
+[![CI](https://github.com/Mohamed1984/DoxXGenerator/actions/workflows/ci.yml/badge.svg)](https://github.com/Mohamed1984/DoxXGenerator/actions/workflows/ci.yml)
 [![NuGet](https://img.shields.io/nuget/v/DocXGenerator.svg)](https://www.nuget.org/packages/DocXGenerator)
 [![NuGet downloads](https://img.shields.io/nuget/dt/DocXGenerator.svg)](https://www.nuget.org/packages/DocXGenerator)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.TXT)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.txt)
 
 DocX Generator turns a Word template (`.docx`) and JSON data into a finished Word report.
 
@@ -485,7 +486,7 @@ Inside a context you can only reach outer data through a **named** context. The 
 
 ### Other limitations
 
-- `@Context` and `@Repeat` items must be JSON objects. If a `@Context` path cannot be resolved, the matching `@EndContext` still closes a scope, which can make the bindings after it resolve against the wrong data.
+- `@Context` and `@Repeat` items must be JSON objects. If a `@Context` path does not resolve to an object, the `@Context` directive stays visible in the output and the bindings inside its scope are left unresolved. Bindings after the matching `@EndContext` are not affected.
 - `@RowShow`, `@RowHide`, `@ColShow` and `@ColHide` need a real JSON boolean. A string such as `"true"` causes an exception.
 - Index variables are replaced as plain text. With a variable `i`, any `#i…` text in the row is affected, including `#id`. Use distinct names when you nest repeats, such as `r` and `c`.
 - Images are bound in the document body only, not in headers or footers.
@@ -497,14 +498,12 @@ Inside a context you can only reach outer data through a **named** context. The 
 |---|---|
 | [`Examples/BasicExample/Program.cs`](Examples/BasicExample/Program.cs) | Console app that generates a report from a template and JSON |
 | [`Examples/Workspace/template.docx`](Examples/Workspace/template.docx) + [`data.json`](Examples/Workspace/data.json) | The quick start example from this README |
-| [`Examples/Workspace/CreditProgramCourseStudentList.docx`](Examples/Workspace/CreditProgramCourseStudentList.docx) + [`studentList.json`](Examples/Workspace/studentList.json) | A tabular student list (right-to-left Arabic content) |
-| [`Examples/Workspace/imageTemplate.docx`](Examples/Workspace/imageTemplate.docx) + [`imageData.json`](Examples/Workspace/imageData.json) | Image binding with `@Image` |
 
-The example reads its template and JSON from the current directory. To run it, start from `Examples/Workspace`:
+The example takes the template, data and output paths as arguments. To run the quick start example:
 
 ```bash
 cd Examples/Workspace
-dotnet run --project ../BasicExample/BasicExample.csproj --no-launch-profile
+dotnet run --project ../BasicExample/BasicExample.csproj --no-launch-profile -- template.docx data.json result.docx
 ```
 
 ## 10. Support and license
@@ -515,4 +514,4 @@ If DocX Generator saves you time, you can support its development with a donatio
 
 [![Donate with PayPal](docs/images/paypal-donate-button.png)](https://paypal.me/MohamedHamdy1984?country.x=EG&locale.x=en_US)
 
-DocX Generator is released under the [MIT License](LICENSE.TXT).
+DocX Generator is released under the [MIT License](LICENSE.txt).
